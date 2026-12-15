@@ -303,8 +303,109 @@ def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: 
 # Fallback (no LLM available) — deterministic template composer
 # ---------------------------------------------------------------------------
 
+def _fallback_followup(merchant: dict, trigger: dict, customer: Optional[dict],
+                       conversation_history: list[dict]) -> Optional[dict]:
+    """Answer common follow-ups from supplied context when the LLM is unavailable."""
+    latest = next((str(turn.get("content", "")) for turn in reversed(conversation_history)
+                   if turn.get("role") == "merchant"), "").strip()
+    if not latest:
+        return None
+
+    text = latest.lower().strip(" ?.!\t")
+    payload = trigger.get("payload", {}) or {}
+    identity = merchant.get("identity", {}) or {}
+    name = identity.get("owner_first_name") or identity.get("name") or "there"
+
+    def find_value(objects: list[dict], keys: tuple[str, ...]):
+        for obj in objects:
+            for key in keys:
+                value = obj.get(key)
+                if value not in (None, "", []):
+                    return value
+        return None
+
+    def render_slots(slots: list) -> str:
+        labels = [s.get("label") or s.get("date_time") or s.get("datetime")
+                  for s in slots if isinstance(s, dict)]
+        labels = [str(label) for label in labels if label]
+        return " or ".join(labels)
+
+    if re.search(r"\b(who are you|your name|what is your name)\b", text):
+        return {"body": "I’m Vera, magicpin’s merchant assistant.", "cta": "none",
+                "rationale": "Answered the merchant's identity question directly."}
+
+    if re.search(r"\b(clinic|business|shop|merchant) name\b|\bwhat is the name\b", text):
+        business_name = identity.get("name")
+        if business_name:
+            return {"body": str(business_name), "cta": "none",
+                    "rationale": "Answered using the merchant identity in context."}
+        return {"body": "I don’t have the business name in the context I received.", "cta": "none",
+                "rationale": "The requested identity detail is not present in context."}
+
+    if re.search(r"\b(amount|price|cost|fee)\b", text):
+        subscription = merchant.get("subscription", {}) or {}
+        amount = find_value([payload, subscription],
+                            ("renewal_amount", "amount", "price", "fee", "plan_price"))
+        if amount is not None:
+            return {"body": f"The amount is {amount}.", "cta": "none",
+                    "rationale": "Answered the amount question from supplied account or trigger data."}
+        return {"body": "I don’t see an amount in the details I received.", "cta": "none",
+                "rationale": "No amount was supplied in the active context."}
+
+    if re.search(r"\b(slot|available time|appointment time)\b", text):
+        slots = payload.get("available_slots") or payload.get("slots") or []
+        slot_text = render_slots(slots) if isinstance(slots, list) else ""
+        if slot_text:
+            return {"body": f"The available slots are {slot_text}.", "cta": "none",
+                    "rationale": "Listed the available slots from the active trigger."}
+        return {"body": "I don’t have any appointment slots in the details I received.", "cta": "none",
+                "rationale": "No appointment slots were supplied in the active context."}
+
+    if re.search(r"\b(where|location|address)\b", text):
+        location = find_value([identity], ("address", "locality", "city"))
+        if location:
+            return {"body": f"The location I have is {location}.", "cta": "none",
+                    "rationale": "Answered from the merchant's supplied location."}
+        return {"body": "I don’t have a location in the details I received.", "cta": "none",
+                "rationale": "No location was supplied in the active context."}
+
+    if re.search(r"\b(when|what date|which date|how many days|how long)\b", text):
+        due_date = find_value([payload, merchant.get("subscription", {}) or {}],
+                              ("due_date", "deadline", "effective_date", "effective_from",
+                               "changed_on", "appointment_date", "date", "days_remaining",
+                               "days_until"))
+        if due_date is not None:
+            unit = "days" if isinstance(due_date, (int, float)) else ""
+            return {"body": f"{due_date}{(' ' + unit) if unit else ''}.", "cta": "none",
+                    "rationale": "Answered the timing question from supplied trigger/account data."}
+        return {"body": "I don’t see a date or timing detail in the context I received.", "cta": "none",
+                "rationale": "No date or timing detail was supplied in the active context."}
+
+    if re.search(r"\b(details?|more information|explain)\b", text):
+        facts = [f"{key.replace('_', ' ')}: {value}" for key, value in payload.items()
+                 if value not in (None, "", [], {}) and not key.endswith("_id")]
+        if facts:
+            return {"body": f"Here are the details I have: {'; '.join(facts[:5])}.", "cta": "none",
+                    "rationale": "Summarized only facts present in the active trigger."}
+        return {"body": "I don’t have additional details beyond the message already sent.", "cta": "none",
+                "rationale": "The active context contains no further details."}
+
+    # Do not replay the opening alert for acknowledgements, corrections, or
+    # statements that do not ask a question.
+    if not re.search(r"\?", latest) and not re.search(r"\b(what|when|where|who|which|how|why|can you|could you|tell me)\b", text):
+        return {"body": f"Got it, {name}.", "cta": "none",
+                "rationale": "Acknowledged the merchant without repeating the opening trigger."}
+    return None
+
+
 def _fallback_compose(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None,
-                      reason: str = "no LLM configured") -> dict:
+                      reason: str = "no LLM configured",
+                      conversation_history: Optional[list[dict]] = None) -> dict:
+    if conversation_history:
+        followup = _fallback_followup(merchant, trigger, customer, conversation_history)
+        if followup:
+            return followup
+
     identity = merchant.get("identity", {})
     name = identity.get("owner_first_name") or identity.get("name", "there")
     kind = trigger.get("kind", "")
@@ -356,12 +457,16 @@ def compose_message(category: dict, merchant: dict, trigger: dict, customer: Opt
 
     client = _get_client()
     if client is None:
-        result = _fallback_compose(category, merchant, trigger, customer, reason="no LLM configured: set OPENAI_API_KEY")
+        result = _fallback_compose(category, merchant, trigger, customer,
+                                   reason="no LLM configured: set OPENAI_API_KEY",
+                                   conversation_history=conversation_history)
     else:
         user_prompt = _build_user_prompt(category, merchant, trigger, customer, conversation_history)
         llm_data, err_msg = _call_llm(client, user_prompt)
         if llm_data is None:
-            result = _fallback_compose(category, merchant, trigger, customer, reason=f"LLM call failed: {err_msg}")
+            result = _fallback_compose(category, merchant, trigger, customer,
+                                       reason=f"LLM call failed: {err_msg}",
+                                       conversation_history=conversation_history)
         else:
             result = llm_data
 

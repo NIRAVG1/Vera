@@ -22,6 +22,7 @@ Run:
 
 from __future__ import annotations
 
+from copy import deepcopy
 import time
 import logging
 import os
@@ -299,6 +300,11 @@ async def reply(body: ReplyBody):
 
     category = store.get("category", state.category_slug) if state.category_slug else None
     merchant = store.get("merchant", state.merchant_id) if state.merchant_id else None
+    if merchant and state.preferred_name:
+        merchant = deepcopy(merchant)
+        identity = dict(merchant.get("identity", {}))
+        identity["owner_first_name"] = state.preferred_name
+        merchant["identity"] = identity
     customer = store.get("customer", state.customer_id) if state.customer_id else None
     trigger = store.get("trigger", state.trigger_id) if state.trigger_id else None
 

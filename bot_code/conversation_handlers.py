@@ -58,6 +58,7 @@ class ConversationState:
     unanswered_nudges: int = 0
     consecutive_auto_replies: int = 0
     last_merchant_message: Optional[str] = None
+    preferred_name: Optional[str] = None
     turns: list[dict] = field(default_factory=list)
     ended: bool = False
 
@@ -81,6 +82,25 @@ def respond(state: ConversationState, message: str, turn_number: int,
 
     state.last_merchant_message = message
     state.turns.append({"role": "merchant", "content": message})
+
+    # Treat a short name correction as profile context, not as a request to
+    # repeat the active trigger. Keep the correction for later turns too.
+    name_match = re.match(
+        r"^\s*(?:my\s+)?name\s+is\s+([A-Za-z][A-Za-z .'-]{0,39})\s*[.!]?\s*$",
+        message,
+        flags=re.IGNORECASE,
+    )
+    if name_match:
+        preferred_name = name_match.group(1).strip(" .'-")
+        if preferred_name:
+            preferred_name = preferred_name[0].upper() + preferred_name[1:]
+            state.preferred_name = preferred_name
+            return {
+                "action": "send",
+                "body": f"Got it, {preferred_name} — I’ll address you as {preferred_name} going forward.",
+                "cta": "none",
+                "rationale": "Acknowledged the merchant's name correction and saved it for this conversation.",
+            }
 
     # --- 1. Hostile / explicit stop request -> graceful exit, no more pitching.
     if is_hostile:
