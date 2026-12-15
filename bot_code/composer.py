@@ -153,6 +153,8 @@ Hard rules:
 - Match the merchant's/customer's language preference. If it includes Hindi, write natural
   Hindi-English code-mix (Devanagari not required, Roman Hindi is fine) — don't default to pure English.
 - Anchor on the single most specific, verifiable fact available (a number, date, source, or headline).
+- Before drafting, rank the available signals by urgency and relevance to this merchant's current category and performance; use only the best one, then select a supporting merchant fact if it strengthens that signal.
+- For an initial message, lead with one real trigger and connect it to one relevant merchant or category fact when the context supplies one. Use an offer only if it is active on this merchant and fits the trigger. Never invent local search volume, discounts, dates, or benchmarks; avoid generic campaign asks. End with one low-effort CTA.
 - No preamble ("I hope you're doing well..."), no re-introduction if conversation_history shows prior turns.
 - Keep initial messages to 2-4 sentences and land the ask in the last sentence. Keep conversational
   replies as short as the answer allows.
@@ -410,33 +412,223 @@ def _fallback_compose(category: dict, merchant: dict, trigger: dict, customer: O
     name = identity.get("owner_first_name") or identity.get("name", "there")
     kind = trigger.get("kind", "")
     payload = trigger.get("payload", {}) or {}
+    active_offers = [offer for offer in (merchant.get("offers") or [])
+                     if offer.get("status") == "active"]
+    active_offer_title = next((offer.get("title") for offer in active_offers
+                               if offer.get("title")), None)
 
-    if kind == "research_digest":
-        top_item_id = payload.get("top_item_id")
-        item = next((d for d in category.get("digest", []) if d.get("id") == top_item_id), None)
+    def digest_item_for_payload():
+        item_id = payload.get("top_item_id") or payload.get("digest_item_id")
+        return next((item for item in category.get("digest", [])
+                     if item.get("id") == item_id), None)
+
+    def deadline():
+        return payload.get("deadline_iso") or payload.get("deadline") or payload.get("effective_date")
+
+    if kind in ("research_digest", "regulation_change", "cde_opportunity"):
+        item = digest_item_for_payload()
         if item:
-            body = (f"{name}, {item.get('source', 'a recent industry note')} — {item.get('title', '')}. "
-                    f"Want the full summary?")
+            title = item.get("title", "")
+            source = item.get("source")
+            date = deadline()
+            if kind == "regulation_change" and date:
+                body = f"{name}, {title} takes effect {date}. Want the compliance summary?"
+            else:
+                citation = f" ({source})" if source else ""
+                body = f"{name}, {title}{citation}. Want the key takeaway for your business?"
         else:
-            body = f"{name}, there's a new item in this week's category digest worth a look. Want the summary?"
+            # No digest payload arrived, so avoid making up a headline or claim.
+            body = f"{name}, I have a {kind.replace('_', ' ')} item for your {category.get('display_name', 'business')}. Want me to pull the details?"
+    elif kind == "supply_alert":
+        molecule = payload.get("molecule")
+        batches = payload.get("affected_batches", [])
+        manufacturer = payload.get("manufacturer")
+        if molecule and batches:
+            batch_text = ", ".join(str(batch) for batch in batches)
+            maker_text = f" from {manufacturer}" if manufacturer else ""
+            noun = "batch" if len(batches) == 1 else "batches"
+            body = (f"{name}, recall alert: {molecule} {noun} {batch_text}{maker_text}. "
+                    "Please remove them from stock and reply YES once done.")
+        else:
+            body = f"{name}, there’s a supply alert for your pharmacy. Want the exact affected items?"
+    elif kind == "gbp_unverified":
+        path = payload.get("verification_path")
+        uplift = payload.get("estimated_uplift_pct")
+        uplift_text = f" The estimated visibility uplift is {uplift * 100:.0f}%." if isinstance(uplift, (int, float)) else ""
+        path_text = f" The listed verification options are {str(path).replace('_', ' or ')}." if path else ""
+        body = f"{name}, your business listing is still unverified.{uplift_text}{path_text} Want the verification steps?"
+    elif kind == "review_theme_emerged":
+        theme = str(payload.get("theme", "customer feedback")).replace("_", " ")
+        count = payload.get("occurrences_30d")
+        trend = payload.get("trend")
+        evidence = f" in {count} reviews over 30 days" if isinstance(count, int) else ""
+        direction = f"; the trend is {trend}" if trend else ""
+        body = f"{name}, {theme}{evidence}{direction}. Want one practical fix to review?"
+    elif kind == "ipl_match_today":
+        match = payload.get("match")
+        venue = payload.get("venue")
+        time = payload.get("match_time_iso")
+        if match:
+            when = f" at {time}" if time else " tonight"
+            place = f" at {venue}" if venue else ""
+            body = f"{name}, {match}{when}{place}. Want a match-day plan for your restaurant?"
+        else:
+            body = f"{name}, there’s a local match today. Want a match-day plan for your restaurant?"
+    elif kind == "category_seasonal":
+        trends = payload.get("trends", [])
+        selected = next((m for item in trends
+                         if (m := re.match(r"(.+?)_demand_\+(\d+)", str(item)))), None)
+        if selected:
+            service, increase = selected.groups()
+            body = f"{name}, seasonal demand for {service.replace('_', ' ')} is up {increase}%. Want to review your stock or listing?"
+        else:
+            body = f"{name}, seasonal demand has shifted in your category. Want the specific changes to check?"
     elif kind == "recall_due" and customer:
         c_name = customer.get("identity", {}).get("name", "there")
         slots = payload.get("available_slots", [])
         slot_text = " or ".join(s.get("label", "") for s in slots[:2]) if slots else "a slot that works for you"
-        body = (f"Hi {c_name}, it's time for your next visit — we have {slot_text} open. "
-                f"Reply to book.")
+        due = f" by {payload['due_date']}" if payload.get("due_date") else ""
+        body = f"Hi {c_name}, your {str(payload.get('service_due', 'next visit')).replace('_', ' ')} is due{due}. We have {slot_text} open; which works for you?"
     elif kind in ("perf_dip", "seasonal_perf_dip"):
         metric = payload.get("metric", "your numbers")
         pct = payload.get("delta_pct")
+        window = payload.get("window")
+        period = f" over {window}" if window else " this week"
         if isinstance(pct, (int, float)):
-            body = f"{name}, {metric} dropped {abs(pct)*100:.0f}% this week vs baseline. Want me to look into why?"
+            baseline = payload.get("vs_baseline")
+            baseline_text = f" (baseline {baseline})" if baseline is not None else ""
+            hook = f"{name}, {metric} dropped {abs(pct)*100:.0f}%{period}{baseline_text}."
         else:
-            body = f"{name}, noticed a dip in {metric} this week. Want me to look into why?"
+            hook = f"{name}, noticed a dip in {metric}{period}."
+        if active_offer_title:
+            body = f"{hook} Want to test your active {active_offer_title} to help bring it back up?"
+        else:
+            body = f"{hook} Want me to check the strongest next step?"
+    elif kind == "perf_spike":
+        metric = payload.get("metric")
+        pct = payload.get("delta_pct")
+        if metric and isinstance(pct, (int, float)):
+            window = f" over {payload['window']}" if payload.get("window") else ""
+            driver = f"; possibly driven by {str(payload['likely_driver']).replace('_', ' ')}" if payload.get("likely_driver") else ""
+            body = f"{name}, {metric} is up {abs(pct)*100:.0f}%{window}{driver}. Want to build on what’s working?"
+        else:
+            body = f"{name}, one of your business metrics is up. Want me to show you the exact change?"
     elif kind == "renewal_due":
         days = payload.get("days_remaining")
-        body = f"{name}, your plan renews in {days} days. Want to renew now, or do you have questions first?"
+        amount = payload.get("renewal_amount") or payload.get("amount")
+        plan = (merchant.get("subscription") or {}).get("plan_name") or payload.get("plan_name") or payload.get("plan")
+        details = f"{plan} renews" if plan else "your plan renews"
+        if days is not None:
+            details += f" in {days} days"
+        if amount is not None:
+            details += f" for ₹{amount}"
+        body = f"{name}, {details}. Want to review renewal?"
+    elif kind == "active_planning_intent":
+        topic = str(payload.get("intent_topic", "your idea")).replace("_", " ")
+        body = f"{name}, let’s shape the {topic} you mentioned. Want me to draft the first version?"
+    elif kind == "competitor_opened":
+        competitor = payload.get("competitor_name")
+        distance = payload.get("distance_km")
+        offer = payload.get("their_offer")
+        if competitor and distance is not None:
+            detail = f"{competitor} opened {distance} km away"
+            if offer:
+                detail += f" and lists {offer}"
+            body = f"{name}, {detail}. Want to review how your listing compares?"
+        else:
+            body = f"{name}, a competitor update came in for your area. Want the specific details?"
+    elif kind == "festival_upcoming":
+        festival = payload.get("festival")
+        days = payload.get("days_until")
+        date = payload.get("date")
+        if festival:
+            timing = f" in {days} days" if days is not None else (f" on {date}" if date else "")
+            body = f"{name}, {festival}{timing} is a useful planning window for your {category.get('display_name', 'business')}. Want one prep idea?"
+        else:
+            body = f"{name}, a relevant festival is coming up. Want one category-specific prep idea?"
+    elif kind == "milestone_reached":
+        metric = str(payload.get("metric", "milestone")).replace("_", " ")
+        current = payload.get("value_now")
+        goal = payload.get("milestone_value")
+        if isinstance(current, (int, float)) and isinstance(goal, (int, float)):
+            body = f"{name}, you’re at {current} {metric}; the {goal} milestone is {max(goal - current, 0)} away. Want a simple plan to reach it?"
+        else:
+            body = f"{name}, you’re close to a business milestone. Want the exact progress and next step?"
+    elif kind == "winback_eligible":
+        days = payload.get("days_since_expiry")
+        lapsed = payload.get("lapsed_customers_added_since_expiry")
+        details = []
+        if days is not None:
+            details.append(f"your plan expired {days} days ago")
+        if lapsed is not None:
+            details.append(f"{lapsed} lapsed customers were added since")
+        detail = "; ".join(details) or "your account is eligible to re-engage"
+        body = f"{name}, {detail}. Want to review the win-back option?"
+    elif kind == "customer_lapsed_hard" and customer:
+        c_name = customer.get("identity", {}).get("name", "there")
+        days = payload.get("days_since_last_visit")
+        focus = payload.get("previous_focus")
+        detail = f"we haven’t seen you in {days} days" if days is not None else "it’s been a while"
+        interest = f" and your earlier interest in {str(focus).replace('_', ' ')}" if focus else ""
+        body = f"Hi {c_name}, {detail}{interest}. Would you like to see what’s new?"
+    elif kind == "wedding_package_followup" and customer:
+        c_name = customer.get("identity", {}).get("name", "there")
+        days = payload.get("days_to_wedding")
+        date = payload.get("wedding_date")
+        step = str(payload.get("next_step_window_open", "next step")).replace("_", " ")
+        when = f"in {days} days" if days is not None else (f"on {date}" if date else "")
+        body = f"Hi {c_name}, your wedding is {when}; the {step} window is open. Want to plan that next?"
+    elif kind == "trial_followup" and customer:
+        c_name = customer.get("identity", {}).get("name", "there")
+        slots = payload.get("next_session_options", [])
+        slot = slots[0].get("label") if slots and isinstance(slots[0], dict) else None
+        if slot:
+            body = f"Hi {c_name}, after your trial on {payload.get('trial_date', 'your recent trial')}, the next session is open for {slot}. Shall I reserve it?"
+        else:
+            body = f"Hi {c_name}, would you like to book the next session after your trial?"
+    elif kind == "chronic_refill_due" and customer:
+        c_name = customer.get("identity", {}).get("name", "there")
+        molecules = payload.get("molecule_list", [])
+        stock_out = payload.get("stock_runs_out_iso")
+        medicines = ", ".join(str(molecule) for molecule in molecules) or "your regular medicines"
+        timing = f" before stock runs out on {stock_out}" if stock_out else ""
+        address = " to your saved address" if payload.get("delivery_address_saved") else ""
+        body = f"Hi {c_name}, your {medicines} refill is due{timing}. Should we arrange delivery{address}?"
+    elif kind == "appointment_tomorrow" and customer:
+        c_name = customer.get("identity", {}).get("name", "there")
+        appointment = payload.get("appointment_date") or payload.get("date")
+        time = payload.get("appointment_time") or payload.get("time")
+        when = " ".join(str(part) for part in (appointment, time) if part)
+        body = f"Hi {c_name}, confirming your appointment{(' for ' + when) if when else ' for tomorrow'}. Can you still make it?"
+    elif kind == "dormant_with_vera":
+        topic = payload.get("last_topic")
+        if topic:
+            body = f"{name}, last time we discussed {str(topic).replace('_', ' ')}. Would you like to pick that up?"
+        else:
+            body = f"{name}, what would be most useful to work on for your {category.get('display_name', 'business')} this week?"
+    elif kind == "curious_ask_due":
+        body = f"{name}, which service would you most like to get more bookings for this week?"
+    elif kind in ("category_trend_movement", "trend_movement"):
+        query = payload.get("query") or payload.get("search_term") or payload.get("service")
+        locality = payload.get("locality") or identity.get("locality")
+        count = payload.get("search_count") or payload.get("searches") or payload.get("people_searching")
+        delta = payload.get("delta_yoy") or payload.get("delta_pct")
+        if query and count is not None:
+            area = f" in {locality}" if locality else " nearby"
+            if active_offer_title:
+                body = f"{name}, {count} people{area} searched for {query}. Should we put your active {active_offer_title} in front of them?"
+            else:
+                body = f"{name}, {count} people{area} searched for {query}. Want to draft an offer for that demand?"
+        elif query and isinstance(delta, (int, float)):
+            pct = abs(delta * 100) if abs(delta) <= 1 else abs(delta)
+            direction = "up" if delta >= 0 else "down"
+            body = f"{name}, demand for {query} is {direction} {pct:.0f}% in the available trend data. Want to plan around it?"
+        else:
+            body = f"{name}, I have a local demand signal for your category but no search count or service name. Want me to fetch the full breakdown?"
     else:
-        body = f"{name}, quick update on your account — want the details?"
+        # Only surface a real merchant offer when one is active; never borrow a
+        # category catalog offer and imply the merchant is running it.
+        body = f"{name}, I have a {kind.replace('_', ' ')} update for your {category.get('display_name', 'business')}. Want the specific details?"
 
     return {
         "body": body,
