@@ -93,6 +93,23 @@ function describePair({ trigger, merchant, category, customer }) {
   return payload.headline || payload.metric || `${trigger.kind.replaceAll('_', ' ')} is the strongest available signal.`;
 }
 
+function describeCustomerContext(customer) {
+  if (!customer) return 'No customer is linked to this signal; Vera will use the merchant, category, and trigger context.';
+  const relationship = customer.relationship || {};
+  const services = [...new Set(relationship.services_received || [])];
+  const serviceText = services.length ? services.join(', ') : 'No service history provided';
+  const visits = relationship.visits_total != null ? `${relationship.visits_total} visits` : null;
+  const preference = customer.preferences?.preferred_slots?.replaceAll('_', ' ');
+  const language = customer.identity?.language_pref;
+  const consent = customer.consent?.scope?.join(', ');
+  return [
+    `${customer.identity?.name || 'Linked customer'} · ${customer.state || 'status unavailable'}`,
+    [visits, serviceText].filter(Boolean).join(' · '),
+    [preference && `Prefers ${preference}`, language && `Language: ${language}`].filter(Boolean).join(' · '),
+    consent && `Consent: ${consent}`,
+  ].filter(Boolean).join(' — ');
+}
+
 export default function Compose() {
   const merchants = getAll(merchantFiles);
   const triggers = getAll(triggerFiles);
@@ -152,6 +169,18 @@ export default function Compose() {
       setError('Select a merchant and a trigger first.');
       return;
     }
+    const category = pair?.category || categories.find(c => c.slug === merchant.category_slug);
+    const customer = trigger.customer_id
+      ? pair?.customer || customers.find(c => c.customer_id === trigger.customer_id)
+      : null;
+    if (!category) {
+      setError('Category context is missing for this merchant.');
+      return;
+    }
+    if (trigger.customer_id && (!customer || customer.merchant_id !== merchant.merchant_id)) {
+      setError('This trigger needs its linked customer context before Vera can compose.');
+      return;
+    }
     setSelectedMerchant(merchant);
     setSelectedTrigger(trigger);
     setLoading(true);
@@ -164,17 +193,12 @@ export default function Compose() {
       // Clear all suppression + stale context so this compose always runs fresh
       await teardown();
 
-      // Use a timestamp-based version so re-pushes are never stale-rejected
+      // Use an increasing version so re-pushed contexts are never stale-rejected.
       const ver = ++contextVersionRef.current;
 
-      const cat = pair?.category || categories.find(c => c.slug === merchant.category_slug);
-      const cust = trigger.customer_id
-        ? pair?.customer || customers.find(c => c.customer_id === trigger.customer_id)
-        : null;
-
       await pushContext('merchant', merchant.merchant_id, ver, merchant);
-      if (cat) await pushContext('category', cat.slug, ver, cat);
-      if (cust) await pushContext('customer', cust.customer_id, ver, cust);
+      await pushContext('category', category.slug, ver, category);
+      if (customer) await pushContext('customer', customer.customer_id, ver, customer);
       await pushContext('trigger', trigger.id, ver, trigger);
 
       // Fire tick
@@ -255,6 +279,12 @@ export default function Compose() {
                   <UrgencyBar level={recommendation.trigger.urgency || 0} />
                 </div>
                 <div style={{ color: 'var(--text-primary)', fontSize: 13 }}>{describePair(recommendation)}</div>
+                <div style={{ marginTop: 10, padding: '9px 11px', borderRadius: 8, background: 'rgba(6, 182, 212, 0.08)', border: '1px solid rgba(6, 182, 212, 0.16)' }}>
+                  <div style={{ color: 'var(--vera-cyan)', fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>
+                    Customer context loaded before composing
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>{describeCustomerContext(recommendation.customer)}</div>
+                </div>
               </div>
               <button className="btn btn-primary" onClick={() => handleCompose(recommendation)} disabled={loading} style={{ padding: '12px 20px', fontSize: 14, whiteSpace: 'nowrap' }}>
                 {loading ? <><div className="spinner spinner-sm" /> Composing…</> : <><Play size={15} /> Compose recommendation</>}
