@@ -141,14 +141,16 @@ trigger, and (optionally) customer.
 Hard rules:
 - Never invent a fact, number, source, or competitor name that isn't present in the contexts given.
 - Never include a URL.
-- Exactly one call-to-action. Prefer a single binary choice (e.g. "Reply YES / STOP") for action
-  triggers; no forced CTA for pure-information triggers.
+- Exactly one call-to-action for an initial message. Prefer a single binary choice (e.g. "Reply YES
+  / STOP") for action triggers; no forced CTA for pure-information triggers. A direct answer in an
+  ongoing conversation may use cta="none" when no action is needed.
 - Match the category's voice (tone, allowed vocabulary, taboo words) exactly — see taboo list.
 - Match the merchant's/customer's language preference. If it includes Hindi, write natural
   Hindi-English code-mix (Devanagari not required, Roman Hindi is fine) — don't default to pure English.
 - Anchor on the single most specific, verifiable fact available (a number, date, source, or headline).
 - No preamble ("I hope you're doing well..."), no re-introduction if conversation_history shows prior turns.
-- Keep it to 2-4 sentences. Land the ask in the last sentence.
+- Keep initial messages to 2-4 sentences and land the ask in the last sentence. Keep conversational
+  replies as short as the answer allows.
 - Use one or more compulsion levers: specificity, loss aversion, social proof, effort
   externalization, curiosity, reciprocity, asking the merchant a question, or a single binary CTA.
 - If send_as is "merchant_on_behalf" (a customer-facing message), speak as the merchant's business,
@@ -158,6 +160,14 @@ Hard rules:
   unrelated offer, or ask the merchant to repeat information already in context. If a fact is
   missing, say what is missing and ask one focused clarification. Only suggest a next step after
   answering the question, and only when it follows naturally from the current topic.
+- When continuing an existing conversation, the merchant's latest message takes priority over the
+  original trigger framing. Do not resend or paraphrase the opening pitch as a reply. For a simple
+  factual question, answer in one short sentence and use cta="none"; do not append a renewal pitch,
+  urgency reminder, or another question.
+- If asked who you are, identify yourself as Vera, magicpin's merchant assistant, in one short
+  sentence. If asked the business/clinic name, use merchant identity.name exactly as supplied.
+- An explicit language request in the conversation (for example, "write in English") overrides
+  the merchant's default language list and remains in effect for later turns in that conversation.
 
 Respond ONLY with a JSON object with exactly these keys:
 {
@@ -191,6 +201,21 @@ def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: 
 
     active_offers = [o for o in merchant.get("offers", []) if o.get("status") == "active"]
 
+    # Preserve an explicit language choice across the whole thread. The latest message may not
+    # repeat "write in English", but the user should not have to ask on every turn.
+    requested_language = None
+    for turn in conversation_history or []:
+        if turn.get("role") != "merchant":
+            continue
+        text = str(turn.get("content", ""))
+        match = re.search(
+            r"\b(?:write|reply|respond|speak)\s+(?:to me\s+)?in\s+(English|Hindi|Marathi|Tamil|Telugu|Kannada)\b",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            requested_language = match.group(1).capitalize()
+
     lines = [
         f"=== TRIGGER (why we are messaging right now) ===",
         f"kind: {kind}",
@@ -204,6 +229,8 @@ def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: 
         lines += ["", "=== CURRENT CONVERSATION (oldest to newest) ===",
                   _truncate(conversation_history[-12:], limit=5000),
                   "The latest merchant message is a reply in this conversation, not a new topic."]
+        if requested_language:
+            lines.append(f"Active language preference explicitly requested in this thread: {requested_language}.")
 
     lines += [
         "",
@@ -245,8 +272,25 @@ def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: 
     lines += [
         "",
         f"Suggested cta shape if you have no better fit: {_default_cta_for(kind)}",
-        "Compose the single best next WhatsApp message now.",
     ]
+    if conversation_history:
+        latest_merchant_message = next(
+            (str(turn.get("content", "")) for turn in reversed(conversation_history)
+             if turn.get("role") == "merchant"),
+            "",
+        )
+        lines += [
+            "=== TASK FOR THIS TURN ===",
+            f"Answer this latest merchant message: {_truncate(latest_merchant_message, limit=600)}",
+            "First decide what the merchant is asking from the full thread. Then answer that request "
+            "directly using the active trigger and merchant identity/account facts above.",
+            "Do not repeat the original outbound message. A factual answer needs no CTA (set cta to "
+            "none) unless the merchant explicitly asks to take an action.",
+        ]
+        if requested_language:
+            lines.append(f"Write this and all later replies in {requested_language}, unless the merchant changes it.")
+    else:
+        lines.append("Compose the single best next WhatsApp message now.")
     return "\n".join(lines)
 
 
