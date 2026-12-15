@@ -66,8 +66,59 @@ def _matches_any(patterns: list[str], text: str) -> bool:
     return any(re.search(p, t) for p in patterns)
 
 
+def _digest_followup(state: ConversationState, message: str, category: Optional[dict],
+                     trigger: Optional[dict]) -> Optional[dict]:
+    """Answer a request for the details of the research that started this thread."""
+    if not re.search(r"\b(details?|more|full summary|explain)\b", message.lower()):
+        return None
+    if not trigger or trigger.get("kind") != "research_digest" or not category:
+        return None
+
+    payload = trigger.get("payload", {}) or {}
+    item_id = payload.get("top_item_id") or payload.get("digest_item_id")
+    item = next((d for d in category.get("digest", []) if d.get("id") == item_id), None)
+    if not item:
+        return {
+            "action": "send",
+            "body": "I don’t have the study summary attached to this message. If you share the title, I’ll pull the right details.",
+            "cta": "open_ended",
+            "rationale": "The merchant requested details, but the referenced digest item is not present in current context.",
+        }
+
+    title = item.get("title", "")
+    summary = item.get("summary", "")
+    source = item.get("source", "the research digest")
+    trial_n = item.get("trial_n")
+    sample = f" (n={trial_n})" if trial_n else ""
+    text = f"{title}. {summary}".strip(" .")
+    return {
+        "action": "send",
+        "body": f"{source}{sample}: {text}. Want me to help identify which patients fit the high-risk group?",
+        "cta": "open_ended",
+        "rationale": "Answered the request using the research item that initiated this conversation, then offered one relevant next step.",
+    }
+
+
+def _appointment_followup(message: str, trigger: Optional[dict], customer: Optional[dict]) -> Optional[dict]:
+    if not re.search(r"\b(appointment|appt)\b", message.lower()) or not re.search(r"\b(date|when|time)\b", message.lower()):
+        return None
+
+    payload = (trigger or {}).get("payload", {}) or {}
+    candidates = [payload.get(k) for k in ("appointment_date", "scheduled_at", "date", "appointment_time")]
+    if customer:
+        candidates += [customer.get(k) for k in ("appointment_date", "scheduled_at", "next_appointment")]
+        candidates += [customer.get("relationship", {}).get(k) for k in ("appointment_date", "scheduled_at", "next_appointment")]
+    value = next((v for v in candidates if isinstance(v, str) and v.strip()), None)
+    if value:
+        return {"action": "send", "body": f"The appointment date I have is {value}. Is that the one you meant?",
+                "cta": "open_ended", "rationale": "Answered from an explicit appointment field in the supplied context."}
+    return {"action": "send", "body": "I don’t see an appointment date in the details I have. Which appointment are you asking about?",
+            "cta": "open_ended", "rationale": "Appointment date was not present in context; asked a brief clarification instead of guessing."}
+
+
 def respond(state: ConversationState, message: str, turn_number: int,
-            category: Optional[dict], merchant: Optional[dict], customer: Optional[dict]) -> dict:
+            category: Optional[dict], merchant: Optional[dict], customer: Optional[dict],
+            trigger: Optional[dict] = None) -> dict:
 
     if state.ended:
         return {"action": "end", "rationale": "Conversation already closed."}
@@ -112,6 +163,14 @@ def respond(state: ConversationState, message: str, turn_number: int,
             }
     else:
         state.consecutive_auto_replies = 0
+
+    # Keep short follow-ups anchored to the message that opened this conversation.
+    result = _digest_followup(state, message, category, trigger)
+    if result:
+        return result
+    result = _appointment_followup(message, trigger, customer)
+    if result:
+        return result
 
     # --- 3. Intent transition: switch straight to action, never re-qualify.
     if is_intent_transition:

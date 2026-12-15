@@ -298,6 +298,7 @@ async def reply(body: ReplyBody):
     category = store.get("category", state.category_slug) if state.category_slug else None
     merchant = store.get("merchant", state.merchant_id) if state.merchant_id else None
     customer = store.get("customer", state.customer_id) if state.customer_id else None
+    trigger = store.get("trigger", state.trigger_id) if state.trigger_id else None
 
     result = handle_reply(
         state=state,
@@ -306,6 +307,7 @@ async def reply(body: ReplyBody):
         category=category,
         merchant=merchant,
         customer=customer,
+        trigger=trigger,
     )
 
     if result.get("action") == "send" and result.get("body"):
