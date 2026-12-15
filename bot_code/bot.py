@@ -102,13 +102,14 @@ async def healthz():
 @app.get("/v1/debug")
 async def debug():
     import os
-    openai_key = os.environ.get("OPENAI_API_KEY", "")
-    groq_key = os.environ.get("GROQ_API_KEY", "")
-    gemini_key = os.environ.get("GEMINI_API_KEY", "")
+    from composer import _get_client, _normalize_api_key
+
+    openai_key = _normalize_api_key(os.environ.get("OPENAI_API_KEY"))
+    groq_key = _normalize_api_key(os.environ.get("GROQ_API_KEY"))
+    gemini_key = _normalize_api_key(os.environ.get("GEMINI_API_KEY"))
     groq_model = os.environ.get("GROQ_MODEL", "gpt-4o-mini")
     llm_base_url = os.environ.get("LLM_BASE_URL", "auto-detected")
 
-    from composer import _get_client
     client = _get_client()
 
     llm_test = None
@@ -127,7 +128,6 @@ async def debug():
 
     return {
         "OPENAI_API_KEY_set": bool(openai_key),
-        "OPENAI_API_KEY_preview": openai_key[:8] + "..." if openai_key else "MISSING",
         "GROQ_API_KEY_set": bool(groq_key),
         "GEMINI_API_KEY_set": bool(gemini_key),
         "GROQ_MODEL": groq_model,

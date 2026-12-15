@@ -27,15 +27,20 @@ _client = None
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "gpt-4o-mini")
 
 
+def _normalize_api_key(value: Optional[str]) -> str:
+    """Remove paste artifacts; API provider keys are ASCII tokens without whitespace."""
+    return "".join(char for char in (value or "").strip() if char.isascii() and not char.isspace())
+
+
 def _get_client():
     """Lazily construct the LLM client (OpenAI-compatible). Returns None if unavailable."""
     global _client
     if _client is not None:
         return _client
 
-    openai_key = os.environ.get("OPENAI_API_KEY")
-    groq_key = os.environ.get("GROQ_API_KEY")
-    gemini_key = os.environ.get("GEMINI_API_KEY")
+    openai_key = _normalize_api_key(os.environ.get("OPENAI_API_KEY"))
+    groq_key = _normalize_api_key(os.environ.get("GROQ_API_KEY"))
+    gemini_key = _normalize_api_key(os.environ.get("GEMINI_API_KEY"))
 
     if openai_key:
         api_key = openai_key
