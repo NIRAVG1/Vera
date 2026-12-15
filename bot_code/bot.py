@@ -240,6 +240,7 @@ async def tick(body: TickBody):
             category_slug=category_slug,
             trigger_id=trg_id,
             sent_bodies=[composed["body"]],
+            turns=[{"role": "vera", "content": composed["body"]}],
             unanswered_nudges=0,
         )
         conversations[conversation_id] = state
@@ -291,6 +292,7 @@ async def reply(body: ReplyBody):
             category_slug=category_slug,
             trigger_id=None,
             sent_bodies=[],
+            turns=[],
             unanswered_nudges=0,
         )
         conversations[body.conversation_id] = state
@@ -312,6 +314,7 @@ async def reply(body: ReplyBody):
 
     if result.get("action") == "send" and result.get("body"):
         state.sent_bodies.append(result["body"])
+        state.turns.append({"role": "vera", "content": result["body"]})
 
     return result
 

@@ -153,6 +153,11 @@ Hard rules:
   externalization, curiosity, reciprocity, asking the merchant a question, or a single binary CTA.
 - If send_as is "merchant_on_behalf" (a customer-facing message), speak as the merchant's business,
   not as "Vera" — never mention Vera by name to a customer.
+- For a reply, read the whole conversation and the active trigger before answering. Answer the
+  merchant's latest question directly using supplied facts. Do not change topics, introduce an
+  unrelated offer, or ask the merchant to repeat information already in context. If a fact is
+  missing, say what is missing and ask one focused clarification. Only suggest a next step after
+  answering the question, and only when it follows naturally from the current topic.
 
 Respond ONLY with a JSON object with exactly these keys:
 {
@@ -168,7 +173,8 @@ def _truncate(obj: Any, limit: int = 6000) -> str:
     return s if len(s) <= limit else s[:limit] + "...<truncated>"
 
 
-def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: Optional[dict]) -> str:
+def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: Optional[dict],
+                       conversation_history: Optional[list[dict]] = None) -> str:
     kind = trigger.get("kind", "")
     identity = merchant.get("identity", {})
     voice = category.get("voice", {})
@@ -194,6 +200,10 @@ def _build_user_prompt(category: dict, merchant: dict, trigger: dict, customer: 
     ]
     if resolved_digest_item:
         lines.append(f"resolved digest item (use this, don't re-derive): {_truncate(resolved_digest_item)}")
+    if conversation_history:
+        lines += ["", "=== CURRENT CONVERSATION (oldest to newest) ===",
+                  _truncate(conversation_history[-12:], limit=5000),
+                  "The latest merchant message is a reply in this conversation, not a new topic."]
 
     lines += [
         "",
@@ -290,7 +300,8 @@ def _fallback_compose(category: dict, merchant: dict, trigger: dict, customer: O
 # ---------------------------------------------------------------------------
 
 def compose_message(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None,
-                     sent_bodies: Optional[list[str]] = None) -> dict:
+                     sent_bodies: Optional[list[str]] = None,
+                     conversation_history: Optional[list[dict]] = None) -> dict:
     kind = trigger.get("kind", "")
     send_as = _send_as_for(trigger)
 
@@ -298,7 +309,7 @@ def compose_message(category: dict, merchant: dict, trigger: dict, customer: Opt
     if client is None:
         result = _fallback_compose(category, merchant, trigger, customer, reason="no LLM configured: set OPENAI_API_KEY")
     else:
-        user_prompt = _build_user_prompt(category, merchant, trigger, customer)
+        user_prompt = _build_user_prompt(category, merchant, trigger, customer, conversation_history)
         llm_data, err_msg = _call_llm(client, user_prompt)
         if llm_data is None:
             result = _fallback_compose(category, merchant, trigger, customer, reason=f"LLM call failed: {err_msg}")

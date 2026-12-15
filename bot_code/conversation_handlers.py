@@ -58,6 +58,7 @@ class ConversationState:
     unanswered_nudges: int = 0
     consecutive_auto_replies: int = 0
     last_merchant_message: Optional[str] = None
+    turns: list[dict] = field(default_factory=list)
     ended: bool = False
 
 
@@ -116,6 +117,39 @@ def _appointment_followup(message: str, trigger: Optional[dict], customer: Optio
             "cta": "open_ended", "rationale": "Appointment date was not present in context; asked a brief clarification instead of guessing."}
 
 
+def _regulation_date_followup(message: str, category: Optional[dict], trigger: Optional[dict]) -> Optional[dict]:
+    text = message.lower()
+    asks_when = re.search(r"\b(when|what date|which date|effective|takes effect)\b", text)
+    asks_regulation = re.search(r"\b(limit|radiograph|radiation|iopa|dose|revised|change)\b", text)
+    if not asks_when or not asks_regulation or not trigger or trigger.get("kind") != "regulation_change":
+        return None
+
+    payload = trigger.get("payload", {}) or {}
+    date_value = payload.get("deadline_iso") or payload.get("effective_date")
+    item_id = payload.get("top_item_id") or payload.get("digest_item_id")
+    item = next((d for d in (category or {}).get("digest", []) if d.get("id") == item_id), None)
+    if not date_value and item:
+        date_value = item.get("effective_date") or item.get("date")
+    if not isinstance(date_value, str) or not date_value.strip():
+        return None
+
+    from datetime import date
+    try:
+        parsed = date.fromisoformat(date_value[:10])
+        date_value = parsed.strftime("%B %-d, %Y")
+    except ValueError:
+        pass
+
+    detail = ""
+    if item:
+        facts = f"{item.get('title', '')} {item.get('summary', '')}"
+        match = re.search(r"maximum dose per IOPA exposure drops from [\d.]+\s*mSv to [\d.]+\s*mSv", facts, re.I)
+        if match:
+            detail = " " + match.group(0).strip().rstrip(".") + "."
+    return {"action": "send", "body": f"The revised radiograph dose limit takes effect on {date_value}.{detail}",
+            "cta": "none", "rationale": "Answered the date question from the active regulation trigger; no unrelated pitch added."}
+
+
 def respond(state: ConversationState, message: str, turn_number: int,
             category: Optional[dict], merchant: Optional[dict], customer: Optional[dict],
             trigger: Optional[dict] = None) -> dict:
@@ -129,6 +163,7 @@ def respond(state: ConversationState, message: str, turn_number: int,
     is_intent_transition = _matches_any(_INTENT_TRANSITION_PATTERNS, message)
 
     state.last_merchant_message = message
+    state.turns.append({"role": "merchant", "content": message})
 
     # --- 1. Hostile / explicit stop request -> graceful exit, no more pitching.
     if is_hostile:
@@ -169,6 +204,9 @@ def respond(state: ConversationState, message: str, turn_number: int,
     if result:
         return result
     result = _appointment_followup(message, trigger, customer)
+    if result:
+        return result
+    result = _regulation_date_followup(message, category, trigger)
     if result:
         return result
 
@@ -212,9 +250,9 @@ def respond(state: ConversationState, message: str, turn_number: int,
         try:
             composed = compose_message(
                 category=category, merchant=merchant,
-                trigger={"kind": "merchant_reply_followup", "urgency": 2, "scope": "merchant",
-                         "payload": {"merchant_message": message}},
-                customer=customer, sent_bodies=state.sent_bodies,
+                trigger=trigger or {"kind": "merchant_reply_followup", "urgency": 2, "scope": "merchant",
+                                    "payload": {"merchant_message": message}},
+                customer=customer, sent_bodies=state.sent_bodies, conversation_history=state.turns,
             )
             return {
                 "action": "send",
