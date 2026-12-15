@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Send, Zap, Play, ChevronRight } from 'lucide-react';
+import { Send, Play, Sparkles } from 'lucide-react';
 import { pushContext, tick, reply, teardown } from '../api/client';
 
 // Pre-load dataset files via glob import
@@ -7,6 +7,15 @@ const merchantFiles = import.meta.glob('/src/data/merchants/*.json', { eager: tr
 const triggerFiles = import.meta.glob('/src/data/triggers/*.json', { eager: true });
 const categoryFiles = import.meta.glob('/src/data/categories/*.json', { eager: true });
 const customerFiles = import.meta.glob('/src/data/customers/*.json', { eager: true });
+const customerConsentByKind = {
+  recall_due: 'recall_reminders',
+  appointment_tomorrow: 'appointment_reminders',
+  chronic_refill_due: 'refill_reminders',
+  customer_lapsed_soft: 'winback_offers',
+  customer_lapsed_hard: 'winback_offers',
+  wedding_package_followup: 'bridal_package_followup',
+  trial_followup: 'treatment_followup',
+};
 
 function getAll(files) {
   return Object.values(files).map(m => m.default || m);
@@ -22,6 +31,68 @@ function UrgencyBar({ level }) {
   );
 }
 
+function rankPair(trigger, merchant, category, customer) {
+  const payload = trigger.payload || {};
+  const daysRemaining = Number(payload.days_remaining ?? merchant.subscription?.days_remaining);
+  const deltaPct = Number(payload.delta_pct);
+  let score = Number(trigger.urgency || 0) * 10;
+
+  // Favor signals that are timely and directly supported by this merchant's state.
+  if (['regulation_change', 'supply_alert'].includes(trigger.kind)) score += 16;
+  if (trigger.kind === 'renewal_due' && Number.isFinite(daysRemaining)) {
+    score += daysRemaining <= 14 ? 22 : daysRemaining <= 30 ? 12 : 0;
+  }
+  if (['perf_dip', 'seasonal_perf_dip'].includes(trigger.kind) && Number.isFinite(deltaPct)) {
+    score += Math.min(18, Math.round(Math.abs(deltaPct) * 24));
+  }
+  if (trigger.kind === 'active_planning_intent' && payload.merchant_last_message) score += 15;
+  if (payload.category && payload.category === category?.slug) score += 5;
+  if (trigger.scope === 'customer' && customer?.merchant_id === merchant.merchant_id) score += 5;
+  if (customer) {
+    if (customer.state?.includes('lapsed')) score += 4;
+    if (customer.preferences?.reminder_opt_in) score += 5;
+    if (customer.preferences?.channel === 'whatsapp') score += 2;
+  }
+  if (trigger.kind === 'recall_due' && customer) score += 10;
+  if (trigger.kind === 'research_digest') {
+    const hasMatchingDigest = category?.digest?.some(item =>
+      item.id === (payload.top_item_id || payload.digest_item_id));
+    if (hasMatchingDigest) score += 8;
+    if (Number(merchant.customer_aggregate?.high_risk_adult_count) > 0) score += 6;
+  }
+
+  return score;
+}
+
+function describePair({ trigger, merchant, category, customer }) {
+  const payload = trigger.payload || {};
+  if (trigger.kind === 'renewal_due') {
+    const days = payload.days_remaining ?? merchant.subscription?.days_remaining;
+    const amount = payload.renewal_amount;
+    const plan = payload.plan || merchant.subscription?.plan || 'plan';
+    return `${plan} plan renewal${amount ? ` at ₹${Number(amount).toLocaleString('en-IN')}` : ''}${days != null ? ` in ${days} days` : ''}.`;
+  }
+  if (trigger.kind === 'perf_dip') {
+    const metric = payload.metric || 'performance';
+    const delta = Number(payload.delta_pct);
+    return Number.isFinite(delta)
+      ? `${metric} is down ${Math.round(Math.abs(delta) * 100)}% over ${payload.window || 'the recent period'}.`
+      : `A recent ${metric} decline needs attention.`;
+  }
+  if (trigger.kind === 'regulation_change' || trigger.kind === 'research_digest') {
+    const id = payload.top_item_id || payload.digest_item_id;
+    const item = category?.digest?.find(d => d.id === id);
+    return item?.title || payload.headline || 'A relevant category update is available.';
+  }
+  if (trigger.kind === 'recall_due') {
+    return `${customer?.identity?.name || 'A customer'} has a visit due${payload.due_date ? ` by ${payload.due_date}` : ''}.`;
+  }
+  if (trigger.kind === 'active_planning_intent') {
+    return payload.intent_topic?.replaceAll('_', ' ') || 'A recent merchant request is ready for a useful follow-up.';
+  }
+  return payload.headline || payload.metric || `${trigger.kind.replaceAll('_', ' ')} is the strongest available signal.`;
+}
+
 export default function Compose() {
   const merchants = getAll(merchantFiles);
   const triggers = getAll(triggerFiles);
@@ -34,6 +105,8 @@ export default function Compose() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [filterKind, setFilterKind] = useState('');
+  const [merchantQuery, setMerchantQuery] = useState('');
+  const contextVersionRef = useRef(0);
 
   // Conversation state
   const [convId, setConvId] = useState(null);
@@ -48,15 +121,39 @@ export default function Compose() {
   }, [messages]);
 
   const allKinds = [...new Set(triggers.map(t => t.kind))].sort();
+  const recommendation = triggers
+    .map(trigger => {
+      const merchant = merchants.find(m => m.merchant_id === trigger.merchant_id);
+      if (!merchant) return null;
+      const category = categories.find(c => c.slug === merchant.category_slug);
+      const customer = trigger.customer_id
+        ? customers.find(c => c.customer_id === trigger.customer_id)
+        : null;
+      if (!category || (trigger.customer_id && !customer)) return null;
+      if (customer && customer.merchant_id !== merchant.merchant_id) return null;
+      const requiredConsent = customerConsentByKind[trigger.kind];
+      if (trigger.scope === 'customer' && requiredConsent && !customer?.consent?.scope?.includes(requiredConsent)) return null;
+      return { trigger, merchant, category, customer, score: rankPair(trigger, merchant, category, customer) };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || Number(b.trigger.urgency || 0) - Number(a.trigger.urgency || 0) || a.trigger.id.localeCompare(b.trigger.id))[0] || null;
   const filteredTriggers = filterKind
     ? triggers.filter(t => selectedMerchant ? t.merchant_id === selectedMerchant.merchant_id && t.kind === filterKind : t.kind === filterKind)
     : (selectedMerchant ? triggers.filter(t => t.merchant_id === selectedMerchant.merchant_id) : triggers);
+  const visibleMerchants = merchants.filter(m => {
+    const text = `${m.identity?.name || ''} ${m.identity?.locality || ''} ${m.identity?.city || ''}`.toLowerCase();
+    return text.includes(merchantQuery.trim().toLowerCase());
+  });
 
-  const handleCompose = async () => {
-    if (!selectedMerchant || !selectedTrigger) {
+  const handleCompose = async (pair = null) => {
+    const merchant = pair?.merchant || selectedMerchant;
+    const trigger = pair?.trigger || selectedTrigger;
+    if (!merchant || !trigger) {
       setError('Select a merchant and a trigger first.');
       return;
     }
+    setSelectedMerchant(merchant);
+    setSelectedTrigger(trigger);
     setLoading(true);
     setError('');
     setResult(null);
@@ -68,20 +165,20 @@ export default function Compose() {
       await teardown();
 
       // Use a timestamp-based version so re-pushes are never stale-rejected
-      const ver = Math.floor(Date.now() / 1000);
+      const ver = ++contextVersionRef.current;
 
-      const cat = categories.find(c => c.slug === selectedMerchant.category_slug);
-      const cust = selectedTrigger.customer_id
-        ? customers.find(c => c.customer_id === selectedTrigger.customer_id)
+      const cat = pair?.category || categories.find(c => c.slug === merchant.category_slug);
+      const cust = trigger.customer_id
+        ? pair?.customer || customers.find(c => c.customer_id === trigger.customer_id)
         : null;
 
-      await pushContext('merchant', selectedMerchant.merchant_id, ver, selectedMerchant);
+      await pushContext('merchant', merchant.merchant_id, ver, merchant);
       if (cat) await pushContext('category', cat.slug, ver, cat);
       if (cust) await pushContext('customer', cust.customer_id, ver, cust);
-      await pushContext('trigger', selectedTrigger.id, ver, selectedTrigger);
+      await pushContext('trigger', trigger.id, ver, trigger);
 
       // Fire tick
-      const tickResult = await tick([selectedTrigger.id]);
+      const tickResult = await tick([trigger.id]);
       const action = tickResult.actions?.[0];
 
       if (action) {
@@ -136,13 +233,44 @@ export default function Compose() {
     <>
       <div className="page-header">
         <h1 className="page-title">Compose & Simulate</h1>
-        <p className="page-sub">Pick a merchant + trigger → compose a message → simulate the conversation</p>
+        <p className="page-sub">Vera finds the strongest merchant signal, composes the message, and carries the conversation forward.</p>
       </div>
 
       <div className="page-body">
         {error && <div className="alert alert-error">{error}</div>}
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20, marginBottom: 20 }}>
+        {recommendation && (
+          <div className="card" style={{ marginBottom: 18, borderColor: 'var(--border-glow)', background: 'var(--gradient-card)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 20, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--vera-purple-light)', fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.6px', marginBottom: 8 }}>
+                  <Sparkles size={14} /> Vera’s recommended next message
+                </div>
+                <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 5 }}>{recommendation.merchant.identity?.name}</div>
+                <div style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 7 }}>
+                  {recommendation.merchant.identity?.locality}, {recommendation.merchant.identity?.city} · {recommendation.merchant.category_slug}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 7 }}>
+                  <span className="tag">{recommendation.trigger.kind.replaceAll('_', ' ')}</span>
+                  <UrgencyBar level={recommendation.trigger.urgency || 0} />
+                </div>
+                <div style={{ color: 'var(--text-primary)', fontSize: 13 }}>{describePair(recommendation)}</div>
+              </div>
+              <button className="btn btn-primary" onClick={() => handleCompose(recommendation)} disabled={loading} style={{ padding: '12px 20px', fontSize: 14, whiteSpace: 'nowrap' }}>
+                {loading ? <><div className="spinner spinner-sm" /> Composing…</> : <><Play size={15} /> Compose recommendation</>}
+              </button>
+            </div>
+            <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 12 }}>
+              This choice considers category voice and facts, merchant performance and subscription state, the active trigger, and linked customer status, preferences, and consent. You can still choose another scenario below.
+            </div>
+          </div>
+        )}
+
+        <details style={{ marginBottom: 20 }}>
+          <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)', fontSize: 13, padding: '8px 2px', userSelect: 'none' }}>
+            Choose a specific merchant and trigger manually
+          </summary>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20, marginTop: 10 }}>
           {/* Merchant picker */}
           <div className="card">
             <div className="card-title">1. Select Merchant</div>
@@ -150,12 +278,13 @@ export default function Compose() {
               <input
                 className="form-control"
                 placeholder="Search merchants…"
-                onChange={e => {/* just for visual; filter handled below */}}
+                value={merchantQuery}
+                onChange={e => setMerchantQuery(e.target.value)}
                 id="merchant-search"
               />
             </div>
             <div className="scroll-list">
-              {merchants.map(m => (
+              {visibleMerchants.map(m => (
                 <div
                   key={m.merchant_id}
                   className={`merchant-card ${selectedMerchant?.merchant_id === m.merchant_id ? 'selected' : ''}`}
@@ -218,7 +347,7 @@ export default function Compose() {
         </div>
 
         {/* Action */}
-        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 24 }}>
+        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 24, marginTop: 14 }}>
           <button
             className="btn btn-primary"
             onClick={handleCompose}
@@ -228,6 +357,7 @@ export default function Compose() {
             {loading ? <><div className="spinner spinner-sm" /> Composing via Groq…</> : <><Play size={16} /> Compose Message</>}
           </button>
         </div>
+        </details>
 
         {/* Output */}
         {(result || messages.length > 0) && (
